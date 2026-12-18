@@ -1,0 +1,90 @@
+name: Report
+on:
+  push:
+    paths: ['tools/report.py', '.github/workflows/report.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50298215344
+          name: Pharmacy
+          path: evidence
+      - name: Prepare screenshots and fonts
+        run: |
+          cp -r evidence/captures .
+          ls -l captures
+          head -10 captures/lifecycle.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libreoffice-writer fonts-liberation2 fonts-dejavu-core
+          pip install python-docx pillow pygments pymupdf playwright
+      - name: Repository screenshots
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(channel='chrome',headless=True)
+              page=browser.new_page(viewport={'width':1230,'height':920},device_scale_factor=1.5)
+              for tag,path in [('root',''),('src','/tree/main/app/src/main/java/com/example/todolist')]:
+                  try:
+                      page.goto('https://github.com/Kearchik/pharmacy-checklist'+path,wait_until='domcontentloaded',timeout=30000)
+                      table=page.locator('table').first
+                      table.wait_for(timeout=10000)
+                      print(tag,table.inner_text()[:250])
+                      if ('app' if tag=='root' else 'presentation') in table.inner_text():
+                          table.screenshot(path='github-'+tag+'.png')
+                  except Exception as e:
+                      print(str(e)[:200])
+              browser.close()
+          PY
+      - name: Build and verify report
+        run: |
+          python tools/report.py
+          libreoffice -env:UserInstallation=file:///tmp/officeReport --headless --convert-to pdf --outdir reports reports/*.docx
+          python - <<'PY'
+          import fitz,glob
+          from PIL import Image
+          d=fitz.open(glob.glob('reports/*.pdf')[0])
+          thumb=Image.new('RGB',(4*270,((len(d)+3)//4)*380),'#b2b2b2')
+          for i,p in enumerate(d):
+              lines=p.get_text().strip().splitlines()
+              print('PAGE',i+1,len(lines),lines[0],lines[-2:-1])
+              pix=p.get_pixmap(matrix=fitz.Matrix(.44,.44))
+              thumb.paste(Image.frombytes('RGB',(pix.width,pix.height),pix.samples),(i%4*270,i//4*380))
+          thumb.save('reports/overview.jpg',quality=84)
+          PY
+          cp -r captures reports/screens
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PR3_Sveshnikov
+          path: reports/
+  publish:
+    needs: render
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PR3_Sveshnikov
+          path: reports
+      - name: Publish report and emulator screenshots
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports/PR3_Sveshnikov.docx reports/PR3_Sveshnikov.pdf reports/overview.jpg reports/screens/*.png
+          git diff --cached --quiet || git commit -m "Отчёт по модулю 3 и снимки интерфейса"
+          git push origin HEAD:main
